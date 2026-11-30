@@ -750,7 +750,65 @@ function onRoleSelectChange() {
         pinInput.placeholder = "Supervisor PIN";
     }
 }
+async function copyAbsentReport() {
+    const clsEl = document.getElementById("classSelect");
+    const dateEl = document.getElementById("dateInput");
+    const reportBox = document.getElementById("reportArea");
 
+    const cls = clsEl ? clsEl.value : "";
+    const dateVal = dateEl ? dateEl.value : "";
+    const students = (typeof classesData !== "undefined" && classesData && classesData[cls]) ? classesData[cls] : [];
+
+    const absentees = (typeof getAbsenteesList === "function") ? getAbsenteesList(students) : [];
+
+    const reportText =
+        `📅 Date: ${dateVal}\n` +
+        `🏫 Class: ${cls}\n` +
+        `❌ Absent (${absentees.length}):\n` +
+        (absentees.length
+            ? absentees.map((item, i) => `${i + 1}. ${item.name} — [${item.reason}]`).join("\n")
+            : "No absences");
+
+    if (reportBox) {
+        reportBox.textContent = reportText;
+        reportBox.style.display = "block";
+    }
+
+    let copied = false;
+
+    if (navigator.clipboard && window.isSecureContext) {
+        try {
+            await navigator.clipboard.writeText(reportText);
+            copied = true;
+        } catch (err) {
+            copied = false;
+        }
+    }
+
+    if (!copied) {
+        try {
+            const tempArea = document.createElement("textarea");
+            tempArea.value = reportText;
+            tempArea.setAttribute("readonly", "");
+            tempArea.style.position = "fixed";
+            tempArea.style.top = "-9999px";
+            tempArea.style.left = "-9999px";
+            document.body.appendChild(tempArea);
+            tempArea.select();
+            tempArea.setSelectionRange(0, tempArea.value.length);
+            copied = document.execCommand("copy");
+            document.body.removeChild(tempArea);
+        } catch (err) {
+            copied = false;
+        }
+    }
+
+    if (copied) {
+        alert("✅ تم نسخ التقرير اليومي بنجاح!");
+    } else {
+        alert("⚠️ تعذر النسخ التلقائي للحافظة، لكن التقرير ظهر في مربع التقرير ويمكنك نسخه يدوياً.");
+    }
+}
 function applyRoleLogin() {
     const selected = document.getElementById("roleSelect").value;
     const pin = document.getElementById("rolePinInput").value.trim();
@@ -792,7 +850,31 @@ function applyRoleLogin() {
     populateClassSelect();
     onFilterChange();
 }
+function populateTeacherDropdown() {
+    const selectEl =
+        document.getElementById("teacherSelect") ||
+        document.getElementById("manageTeacherSelector");
+    if (!selectEl) return;
 
+    const teachersObj =
+        (typeof classesData !== "undefined" && classesData && classesData.teachers)
+            ? classesData.teachers
+            : ((typeof window.teachersData !== "undefined" && window.teachersData) ? window.teachersData : {});
+
+    const currentVal = selectEl.value;
+    selectEl.innerHTML = `<option value="">-- اختر المعلم --</option>`;
+
+    Object.entries(teachersObj).forEach(([id, info]) => {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = (info && (info.name || info.teacherName)) ? `${info.name || info.teacherName} (${id})` : id;
+        selectEl.appendChild(opt);
+    });
+
+    if (currentVal) {
+        selectEl.value = currentVal;
+    }
+}
 function applyRoleUI() {
     const badge = document.getElementById("roleBadge");
     const adminBtn = document.getElementById("adminManageBtn");
