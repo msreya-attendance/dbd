@@ -685,6 +685,17 @@ function getAllowedClassesForCurrentUser() {
     return (teacher.classes || []).filter(cls => classesData[cls] !== undefined);
 }
 
+function isRecordVisibleToCurrentUser(record) {
+    if (!record) return false;
+    if (currentRole === "supervisor" || currentRole === "admin") {
+        return true;
+    }
+    if (currentRole === "teacher") {
+        return !!activeTeacherId && record.updatedByTeacherId === activeTeacherId;
+    }
+    return false;
+}
+
 function setSyncStatus(msg) {
     const el = document.getElementById("syncStatus");
     if (el) el.textContent = msg;
@@ -1217,12 +1228,19 @@ async function deleteTeacherAccount(id) {
     renderTeacherManagerUI();
 }
 
-function getRecordDocId(cls, dateVal) {
-    return `${encodeURIComponent(cls)}_${dateVal}`;
+function getOwnerKey() {
+    if (currentRole === "teacher" && activeTeacherId) {
+        return activeTeacherId;
+    }
+    return currentRole || "supervisor";
 }
 
-function getLocalDayKey(cls, dateVal) {
-    return `attendance_record_v2_${cls}_${dateVal}`;
+function getRecordDocId(cls, dateVal, ownerKey = getOwnerKey()) {
+    return `${encodeURIComponent(cls)}_${dateVal}_${encodeURIComponent(ownerKey)}`;
+}
+
+function getLocalDayKey(cls, dateVal, ownerKey = getOwnerKey()) {
+    return `attendance_record_v2_${cls}_${dateVal}_${ownerKey}`;
 }
 
 function parseIsoDateLocal(dateStr) {
@@ -1245,6 +1263,65 @@ function formatShortDayMonth(dateStr) {
     const month = parseInt(parts[1], 10);
     return `${day}/${month}`;
 }
+
+function upsertRecordIntoCache(docId, data) {
+    if (!data || !data.date) return;
+    if (!Array.isArray(monthRecordsCache[data.date])) {
+        monthRecordsCache[data.date] = [];
+    }
+    const key = docId || `${data.className}_${data.date}_${data.updatedByTeacherId || data.updatedByRole || "default"}`;
+    const idx = monthRecordsCache[data.date].findIndex(item => item._docKey === key);
+    const entry = { ...data, _docKey: key };
+    if (idx !== -1) {
+        monthRecordsCache[data.date][idx] = entry;
+    } else {
+        monthRecordsCache[data.date].push(entry);
+    }
+}
+
+function loadLocalRecordsForDate(cls, dayStr) {
+    const prefix = `attendance_record_v2_${cls}_${dayStr}`;
+    for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k === prefix || k.startsWith(prefix + "_"))) {
+            const raw = localStorage.getItem(k);
+            if (raw) {
+                try {
+                    const parsed = JSON.parse(raw);
+                    upsertRecordIntoCache(k, parsed);
+                } catch (e) {}
+            }
+        }
+    }
+}
+
+function getMergedAbsenteesForDate(cls, dayStr) {
+    const dayRecords = Array.isArray(monthRecordsCache[dayStr]) ? monthRecordsCache[dayStr] : [];
+    const visibleRecords = dayRecords.filter(r => r && r.className === cls && isRecordVisibleToCurrentUser(r));
+
+    const byStudent = new Map();
+    const reasonPriority = { "Medical": 3, "Excused": 2, "no Excuse": 1 };
+
+    visibleRecords.forEach(rec => {
+        if (!Array.isArray(rec.absentees)) return;
+        rec.absentees.forEach(item => {
+            const name = typeof item === "string" ? item : item?.name;
+            if (!name) return;
+            const reason = (typeof item === "object" && item?.reason) ? item.reason : "no Excuse";
+            if (!byStudent.has(name)) {
+                byStudent.set(name, { name, reason });
+            } else {
+                const existing = byStudent.get(name);
+                if ((reasonPriority[reason] || 0) > (reasonPriority[existing.reason] || 0)) {
+                    byStudent.set(name, { name, reason });
+                }
+            }
+        });
+    });
+
+    return Array.from(byStudent.values());
+}
+
 async function loadRecordsForDateRange(cls, startDateStr, endDateStr) {
     if (!cls || !startDateStr || !endDateStr) return;
 
@@ -1269,7 +1346,7 @@ async function loadRecordsForDateRange(cls, startDateStr, endDateStr) {
                 snap.forEach(doc => {
                     const data = doc.data();
                     if (data && data.date) {
-                        monthRecordsCache[data.date] = data;
+                        upsertRecordIntoCache(doc.id, data);
                     }
                 });
             }
@@ -1282,12 +1359,7 @@ async function loadRecordsForDateRange(cls, startDateStr, endDateStr) {
     const scanCursor = new Date(startDt.getTime());
     while (scanCursor <= endDt) {
         const dayStr = formatIsoDateLocal(scanCursor);
-        const raw = localStorage.getItem(getLocalDayKey(cls, dayStr));
-        if (raw) {
-            try {
-                monthRecordsCache[dayStr] = JSON.parse(raw);
-            } catch (e) {}
-        }
+        loadLocalRecordsForDate(cls, dayStr);
         scanCursor.setDate(scanCursor.getDate() + 1);
     }
 }
@@ -1312,7 +1384,7 @@ async function loadMonthRecords(cls, dateVal) {
             snap.forEach(doc => {
                 const data = doc.data();
                 if (data && data.date) {
-                    monthRecordsCache[data.date] = data;
+                    upsertRecordIntoCache(doc.id, data);
                 }
             });
             return;
@@ -1324,19 +1396,14 @@ async function loadMonthRecords(cls, dateVal) {
     const daysInMonth = new Date(year, month, 0).getDate();
     for (let day = 1; day <= daysInMonth; day++) {
         const dayStr = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-        const raw = localStorage.getItem(getLocalDayKey(cls, dayStr));
-        if (raw) {
-            try {
-                monthRecordsCache[dayStr] = JSON.parse(raw);
-            } catch (e) {}
-        }
+        loadLocalRecordsForDate(cls, dayStr);
     }
 }
 
-function applyDayStateFromRecord(record) {
+function applyDayStateFromRecords(cls, dateVal) {
     absenceState = {};
-    if (!record || !Array.isArray(record.absentees)) return;
-    record.absentees.forEach(item => {
+    const absentees = getMergedAbsenteesForDate(cls, dateVal);
+    absentees.forEach(item => {
         if (item && item.name) {
             absenceState[item.name] = {
                 absent: true,
@@ -1489,7 +1556,7 @@ async function onFilterChange() {
     const { startIso, endIso } = getWeekDatesRange(dateVal, 0);
     await loadRecordsForDateRange(cls, startIso, endIso);
 
-    applyDayStateFromRecord(monthRecordsCache[dateVal] || null);
+    applyDayStateFromRecords(cls, dateVal);
     renderStudents();
 
     if (document.getElementById("weeklyPanel").classList.contains("open")) {
@@ -1609,7 +1676,6 @@ function getSunToThuWeekRange(dateStr) {
 // حساب أيام غياب كل طالب خلال الأسبوع الحالي (من الأحد إلى الخميس) من monthRecordsCache
 function getWeeklyAbsenceStatsForClass(cls, dateVal, allStudents) {
     const weekRange = getWeekDatesRange(dateVal, 0);
-    // أيام الأسبوع الدراسي من الأحد (0) إلى الخميس (4) فقط
     const sunToThuDates = weekRange.dates.slice(0, 5);
     const startDate = sunToThuDates[0];
     const endDate = sunToThuDates[sunToThuDates.length - 1];
@@ -1622,32 +1688,20 @@ function getWeeklyAbsenceStatsForClass(cls, dateVal, allStudents) {
         };
     });
 
-    const sourceRecords = (typeof monthRecordsCache !== "undefined" && monthRecordsCache) ? monthRecordsCache : {};
-
     sunToThuDates.forEach(dateKey => {
-        // اليوم المفتوح حالياً (dateVal) نأخذه من absenceState الحية ليعكس أي تعديل فوري
         if (dateKey === dateVal) return;
 
-        const dayDoc = sourceRecords[dateKey];
-        if (dayDoc && dayDoc.className === cls && Array.isArray(dayDoc.absentees)) {
-            // استخدام Set لضمان عدم احتساب الطالب أكثر من مرة في نفس اليوم
-            const countedToday = new Set();
-            dayDoc.absentees.forEach(item => {
-                const studentName = typeof item === "string" ? item : (item && item.name);
-                const reason = (item && typeof item === "object" && item.reason) ? item.reason : "no Excuse";
-
-                if (studentName && stats[studentName] && !countedToday.has(studentName)) {
-                    countedToday.add(studentName);
-                    stats[studentName].absentDays += 1;
-                    if (reason === "no Excuse") {
-                        stats[studentName].noExcuseDays += 1;
-                    }
+        const dayAbsentees = getMergedAbsenteesForDate(cls, dateKey);
+        dayAbsentees.forEach(item => {
+            if (item && item.name && stats[item.name]) {
+                stats[item.name].absentDays += 1;
+                if (!item.reason || item.reason === "no Excuse") {
+                    stats[item.name].noExcuseDays += 1;
                 }
-            });
-        }
+            }
+        });
     });
 
-    // إضافة غياب اليوم المفتوح حالياً (dateVal) إذا كان يقع بين الأحد والخميس
     if (dateVal >= startDate && dateVal <= endDate) {
         allStudents.forEach(name => {
             const liveState = absenceState[name];
@@ -1824,8 +1878,8 @@ async function renderWeeklySummaryTable() {
         let dayAbsentees = [];
         if (dayStr === dateVal) {
             dayAbsentees = getAbsenteesList(students);
-        } else if (monthRecordsCache[dayStr] && Array.isArray(monthRecordsCache[dayStr].absentees)) {
-            dayAbsentees = monthRecordsCache[dayStr].absentees;
+        } else {
+            dayAbsentees = getMergedAbsenteesForDate(cls, dayStr);
         }
 
         dayAbsentees.forEach(item => {
@@ -1992,8 +2046,8 @@ async function printAllClassesMonthlyPdf() {
             let dayAbsentees = [];
             if (dayStr === dateVal && cls === originalClass && typeof getAbsenteesList === "function") {
                 dayAbsentees = getAbsenteesList(students);
-            } else if (monthRecordsCache[dayStr] && Array.isArray(monthRecordsCache[dayStr].absentees)) {
-                dayAbsentees = monthRecordsCache[dayStr].absentees;
+            } else {
+                dayAbsentees = getMergedAbsenteesForDate(cls, dayStr);
             }
 
             dayAbsentees.forEach(item => {
@@ -2187,6 +2241,77 @@ async function saveAttendance() {
     const absentees = getAbsenteesList(students);
     const monthKey = dateVal.slice(0, 7);
 
+    if (canEditExcuseReason() && Array.isArray(monthRecordsCache[dateVal]) && monthRecordsCache[dateVal].length > 0) {
+        const reasonMap = new Map(absentees.map(a => [a.name, a.reason]));
+        for (const existingRec of monthRecordsCache[dateVal]) {
+            if (!existingRec || existingRec.className !== cls) continue;
+            const updatedAbsentees = (existingRec.absentees || [])
+                .filter(item => reasonMap.has(item.name))
+                .map(item => ({
+                    name: item.name,
+                    reason: reasonMap.get(item.name) || item.reason || "no Excuse"
+                }));
+
+            const updatedRec = {
+                ...existingRec,
+                absentees: updatedAbsentees,
+                absentCount: updatedAbsentees.length,
+                updatedAt: new Date().toISOString()
+            };
+            delete updatedRec._docKey;
+
+            const ownerKey = existingRec.updatedByTeacherId || existingRec.updatedByRole || "supervisor";
+            const docId = getRecordDocId(cls, dateVal, ownerKey);
+            localStorage.setItem(getLocalDayKey(cls, dateVal, ownerKey), JSON.stringify(updatedRec));
+            upsertRecordIntoCache(docId, updatedRec);
+
+            if (db) {
+                try {
+                    await db.collection("AttendanceRecords").doc(docId).set(updatedRec);
+                } catch (e) {
+                    console.error("Error updating teacher record:", e);
+                }
+            }
+        }
+
+        const alreadyCovered = new Set();
+        (monthRecordsCache[dateVal] || []).forEach(r => {
+            (r.absentees || []).forEach(a => alreadyCovered.add(a.name));
+        });
+        const extraAbsentees = absentees.filter(a => !alreadyCovered.has(a.name));
+        if (extraAbsentees.length > 0) {
+            const supDocId = getRecordDocId(cls, dateVal, getOwnerKey());
+            const supRecord = {
+                className: cls,
+                date: dateVal,
+                monthKey: monthKey,
+                total: students.length,
+                absentCount: extraAbsentees.length,
+                absentees: extraAbsentees,
+                updatedAt: new Date().toISOString(),
+                updatedByRole: currentRole,
+                updatedByTeacherId: null
+            };
+            localStorage.setItem(getLocalDayKey(cls, dateVal, getOwnerKey()), JSON.stringify(supRecord));
+            upsertRecordIntoCache(supDocId, supRecord);
+            if (db) {
+                try {
+                    await db.collection("AttendanceRecords").doc(supDocId).set(supRecord);
+                } catch (e) {}
+            }
+        }
+
+        setSyncStatus("Status: Updated in Cloud Database ✓");
+        renderStudents();
+        if (document.getElementById("weeklyPanel").classList.contains("open")) {
+            await renderWeeklySummaryTable();
+        }
+        alert(`Saved attendance for (${cls}) on ${dateVal}\nAbsent count: ${absentees.length}`);
+        return;
+    }
+
+    const ownerKey = getOwnerKey();
+    const docId = getRecordDocId(cls, dateVal, ownerKey);
     const record = {
         className: cls,
         date: dateVal,
@@ -2199,12 +2324,12 @@ async function saveAttendance() {
         updatedByTeacherId: activeTeacherId || null
     };
 
-    localStorage.setItem(getLocalDayKey(cls, dateVal), JSON.stringify(record));
-    monthRecordsCache[dateVal] = record;
+    localStorage.setItem(getLocalDayKey(cls, dateVal, ownerKey), JSON.stringify(record));
+    upsertRecordIntoCache(docId, record);
 
     if (db) {
         try {
-            await db.collection("AttendanceRecords").doc(getRecordDocId(cls, dateVal)).set(record);
+            await db.collection("AttendanceRecords").doc(docId).set(record);
             setSyncStatus("Status: Saved to Cloud Database ✓");
         } catch (e) {
             console.error("Error saving attendance to Firestore:", e);
