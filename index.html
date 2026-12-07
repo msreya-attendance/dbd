@@ -691,7 +691,12 @@ function isRecordVisibleToCurrentUser(record) {
         return true;
     }
     if (currentRole === "teacher") {
-        return !!activeTeacherId && record.updatedByTeacherId === activeTeacherId;
+        return Boolean(
+            activeTeacherId &&
+            record.updatedByRole === "teacher" &&
+            record.updatedByTeacherId &&
+            String(record.updatedByTeacherId) === String(activeTeacherId)
+        );
     }
     return false;
 }
@@ -734,6 +739,8 @@ function scrollToBottom() {
 function logoutSession() {
     activeTeacherId = null;
     currentRole = "teacher";
+    absenceState = {};
+    monthRecordsCache = {};
     saveSessionToBrowser();
     document.getElementById("roleSelect").value = "teacher";
     onRoleSelectChange();
@@ -855,6 +862,8 @@ function applyRoleLogin() {
         activeTeacherId = matchedTeacher.id;
     }
 
+    absenceState = {};
+    monthRecordsCache = {};
     saveSessionToBrowser();
     document.getElementById("rolePinInput").value = "";
     applyRoleUI();
